@@ -1,263 +1,185 @@
-"""0/1 Knapsack Blitz - exact solver, stdlib only.
+"""Exact 0/1 knapsack solver for the make.fun Knapsack Blitz bounty.
 
-Input:  T, then per case: N W, then N lines "weight value".
-Output: one line per case, the maximum total value within capacity W.
+Input format (stdin): first integer T, then T cases. Each case starts
+with "N W" (item count, capacity) followed by N lines "weight value".
+For every case print the maximum total value that fits in capacity W.
 
-Strategy is chosen per case by size, every path is exact:
-  * meet-in-the-middle for small N with huge capacity,
-  * capacity / value DP when that table is small,
-  * branch-and-bound (efficiency order, fractional bound via prefix
-    sums + bisect) for large cases, with a node budget,
-  * sparse Pareto-frontier DP as the always-terminating fallback.
+Strategy, chosen per case by size, every path exact:
+  * capacity DP when N * W is small,
+  * value DP when N * total_value is small,
+  * meet-in-the-middle when N is small but W is huge,
+  * branch-and-bound in efficiency order with a fractional-knapsack
+    upper bound for everything else.
+Duplicate (weight, value) items are compressed by binary splitting
+before any of the above runs.
 """
+
 import sys
 from bisect import bisect_right
 
+sys.setrecursionlimit(1000000)
 
-def solve_capacity(items, W):
-    dp = [0] * (W + 1)
+
+def compress(items):
+    """Merge identical items into O(log count) bundles."""
+    counts = {}
     for w, v in items:
-        if w > W:
-            continue
-        prev = dp[:W + 1 - w]
-        cand = [x + v for x in prev]
-        dp[w:] = list(map(max, dp[w:], cand))
-    return dp[W]
+        counts[(w, v)] = counts.get((w, v), 0) + 1
+    out = []
+    for (w, v), c in counts.items():
+        k = 1
+        while c:
+            take = min(k, c)
+            out.append((w * take, v * take))
+            c -= take
+            k *= 2
+    return out
 
 
-def solve_value(items, W, total_v):
-    INF = W + 1
-    dp = [INF] * (total_v + 1)
+def dp_capacity(items, cap):
+    dp = [0] * (cap + 1)
+    for w, v in items:
+        for c in range(cap, w - 1, -1):
+            cand = dp[c - w] + v
+            if cand > dp[c]:
+                dp[c] = cand
+    return dp[cap]
+
+
+def dp_value(items, cap):
+    total = sum(v for _, v in items)
+    inf = float("inf")
+    dp = [inf] * (total + 1)
     dp[0] = 0
-    cur_max = 0
     for w, v in items:
-        hi = cur_max
-        src = dp[:hi + 1]
-        cand = [x + w for x in src]
-        dp[v:v + hi + 1] = list(map(min, dp[v:v + hi + 1], cand))
-        cur_max += v
-    for val in range(total_v, -1, -1):
-        if dp[val] <= W:
-            return val
-    return 0
+        for val in range(total, v - 1, -1):
+            cand = dp[val - v] + w
+            if cand < dp[val]:
+                dp[val] = cand
+    best = 0
+    for val in range(total + 1):
+        if dp[val] <= cap and val > best:
+            best = val
+    return best
 
 
-def solve_mitm(items, W):
+def meet_in_middle(items, cap):
     n = len(items)
     half = n // 2
     left, right = items[:half], items[half:]
 
     def subsets(part):
-        out = [(0, 0)]
+        res = [(0, 0)]
         for w, v in part:
-            out += [(sw + w, sv + v) for sw, sv in out if sw + w <= W]
-        return out
+            res += [(sw + w, sv + v) for sw, sv in res if sw + w <= cap]
+        return res
 
-    r = subsets(right)
-    r.sort()
-    # keep Pareto-optimal: weight ascending, value strictly increasing
-    frontier = []
+    right_subs = subsets(right)
+    right_subs.sort()
+    # Keep only Pareto-optimal (weight, value) pairs, value increasing.
+    frontier_w, frontier_v = [], []
     best_v = -1
-    for w, v in r:
+    for w, v in right_subs:
         if v > best_v:
-            frontier.append((w, v))
+            frontier_w.append(w)
+            frontier_v.append(v)
             best_v = v
-    fw = [w for w, _ in frontier]
-    fv = [v for _, v in frontier]
     best = 0
     for w, v in subsets(left):
-        i = bisect_right(fw, W - w) - 1
-        total = v + (fv[i] if i >= 0 else 0)
-        if total > best:
-            best = total
+        idx = bisect_right(frontier_w, cap - w) - 1
+        cand = v + (frontier_v[idx] if idx >= 0 else 0)
+        if cand > best:
+            best = cand
     return best
 
 
-def solve_sparse(items, W, state_cap=None):
-    """Pareto frontier DP. Returns None if frontier exceeds state_cap."""
-    # frontier: parallel lists, weight asc, value strictly asc
-    fw = [0]
-    fv = [0]
-    for w, v in items:
-        if w > W:
-            continue
-        # shifted copy
-        sw = []
-        sv = []
-        lim = W - w
-        for i in range(len(fw)):
-            if fw[i] > lim:
-                break
-            sw.append(fw[i] + w)
-            sv.append(fv[i] + v)
-        # merge fw/fv with sw/sv, pruning dominated states
-        nw = []
-        nv = []
-        i = j = 0
-        nf, ns = len(fw), len(sw)
-        best_v = -1
-        while i < nf or j < ns:
-            if j >= ns or (i < nf and fw[i] < sw[j]):
-                cw, cv = fw[i], fv[i]
-                i += 1
-            elif i >= nf or sw[j] < fw[i]:
-                cw, cv = sw[j], sv[j]
-                j += 1
-            else:  # same weight: keep higher value only
-                cw = fw[i]
-                cv = fv[i] if fv[i] >= sv[j] else sv[j]
-                i += 1
-                j += 1
-            if cv > best_v:
-                nw.append(cw)
-                nv.append(cv)
-                best_v = cv
-        fw, fv = nw, nv
-        if state_cap is not None and len(fw) > state_cap:
-            return None
-    return fv[-1]
-
-
-def solve_bb(items, W, node_cap):
-    """Branch and bound. Returns None if node_cap exceeded."""
-    # efficiency order, ties: heavier first (fewer fractional leftovers)
-    items = sorted(items, key=lambda x: (-x[1] / x[0], -x[0]))
+def branch_and_bound(items, cap):
+    # Sort by value density, densest first; prefix sums give the
+    # fractional (LP) upper bound for any suffix in O(log N).
+    items = sorted(items, key=lambda it: it[1] / it[0], reverse=True)
     n = len(items)
-    ws = [w for w, _ in items]
-    vs = [v for _, v in items]
-    pw = [0] * (n + 1)
-    pv = [0] * (n + 1)
-    for i in range(n):
-        pw[i + 1] = pw[i] + ws[i]
-        pv[i + 1] = pv[i] + vs[i]
+    pref_w = [0] * (n + 1)
+    pref_v = [0] * (n + 1)
+    for i, (w, v) in enumerate(items):
+        pref_w[i + 1] = pref_w[i] + w
+        pref_v[i + 1] = pref_v[i] + v
 
-    # greedy lower bounds: efficiency order, and best single item
-    best = 0
-    cap, val = W, 0
+    def bound(i, room):
+        # Fractional fill of `room` from items[i:].
+        lo, hi = i, n
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if pref_w[mid] - pref_w[i] <= room:
+                lo = mid
+            else:
+                hi = mid - 1
+        gained = pref_v[lo] - pref_v[i]
+        room -= pref_w[lo] - pref_w[i]
+        if lo < n and room > 0:
+            w, v = items[lo]
+            gained += v * room / w
+        return gained
+
+    # Seed the incumbent with a greedy density fill so the bound
+    # prunes from the very first node.
+    room, best = cap, 0
     for w, v in items:
-        if w <= cap:
-            cap -= w
-            val += v
-    best = max(best, val, max(vs) if vs else 0)
-
-    nodes = 0
-    # stack entries: (index, cur_weight, cur_value)
-    stack = [(0, 0, 0)]
+        if w <= room:
+            room -= w
+            best += v
+    # Iterative DFS; stack entries are (index, room, value).
+    stack = [(0, cap, 0)]
     while stack:
-        idx, cw, cv = stack.pop()
-        nodes += 1
-        if nodes > node_cap:
-            return None
-        if cv > best:
-            best = cv
-        if idx >= n:
+        i, room, val = stack.pop()
+        if val > best:
+            best = val
+        if i >= n:
             continue
-        # fractional bound from idx with remaining capacity
-        rem = W - cw
-        # furthest k with pw[k] - pw[idx] <= rem
-        k = bisect_right(pw, pw[idx] + rem, idx, n + 1) - 1
-        bound = cv + (pv[k] - pv[idx])
-        if k < n:
-            leftover = rem - (pw[k] - pw[idx])
-            if leftover:
-                bound += vs[k] * leftover // ws[k]
-        if bound <= best:
+        if val + bound(i, room) <= best:
             continue
-        # exclude branch pushed first so include is explored first
-        stack.append((idx + 1, cw, cv))
-        w = ws[idx]
-        if cw + w <= W:
-            stack.append((idx + 1, cw + w, cv + vs[idx]))
+        w, v = items[i]
+        stack.append((i + 1, room, val))          # skip item i
+        if w <= room:
+            stack.append((i + 1, room - w, val + v))  # take item i
     return best
 
 
-def solve_case(items, W):
-    base = 0
-    clean = []
-    for w, v in items:
-        if v <= 0:
-            continue
-        if w <= 0:
-            base += v
-        elif w <= W:
-            clean.append((w, v))
-    items = clean
-    if not items:
-        return base
-    total_w = sum(w for w, _ in items)
-    total_v = sum(v for _, v in items)
-    if total_w <= W:
-        return base + total_v
-
-    # compress many duplicate items by binary splitting (bounded knapsack)
-    if len(items) >= 64:
-        counts = {}
-        for it in items:
-            counts[it] = counts.get(it, 0) + 1
-        if len(counts) * 2 < len(items):
-            split = []
-            for (w, v), c in counts.items():
-                k = 1
-                while c:
-                    take = k if k < c else c
-                    split.append((w * take, v * take))
-                    c -= take
-                    k <<= 1
-            items = split
-
+def solve_case(items, cap):
+    items = [(w, v) for w, v in items if 0 < w <= cap and v > 0]
+    if not items or cap <= 0:
+        return 0
+    items = compress(items)
+    items = [(w, v) for w, v in items if w <= cap]
     n = len(items)
-    cap_cost = n * (W + 1)
-    val_cost = n * (total_v + 1)
-
-    if cap_cost <= 1_500_000 and cap_cost <= val_cost:
-        return base + solve_capacity(items, W)
-    if val_cost <= 1_500_000:
-        return base + solve_value(items, W, total_v)
-
-    # Branch-and-bound first: on uncorrelated / mildly correlated data
-    # it finishes in milliseconds even for thousands of items. The node
-    # cap bounds the waste on hard (e.g. strongly correlated) cases.
-    ans = solve_bb(items, W, node_cap=800_000)
-    if ans is not None:
-        return base + ans
-    if n <= 40:
-        return base + solve_mitm(items, W)
-    # Hard case: DP table if it is at all affordable, else sparse
-    # frontier with a cap, then whichever exact path remains.
-    if min(cap_cost, val_cost) <= 25_000_000:
-        if cap_cost <= val_cost:
-            return base + solve_capacity(items, W)
-        return base + solve_value(items, W, total_v)
-    ans = solve_sparse(items, W, state_cap=40_000)
-    if ans is not None:
-        return base + ans
-    if min(cap_cost, val_cost) <= 150_000_000:
-        if cap_cost <= val_cost:
-            return base + solve_capacity(items, W)
-        return base + solve_value(items, W, total_v)
-    return base + solve_sparse(items, W)
+    total_v = sum(v for _, v in items)
+    if n * (cap + 1) <= 4_000_000:
+        return dp_capacity(items, cap)
+    if n * (total_v + 1) <= 4_000_000:
+        return dp_value(items, cap)
+    if n <= 36:
+        return meet_in_middle(items, cap)
+    return branch_and_bound(items, cap)
 
 
 def main():
     data = list(map(int, sys.stdin.buffer.read().split()))
     if not data:
         return
-    pos = 0
-    t = data[pos]
-    pos += 1
+    t = data[0]
+    pos = 1
     out = []
     for _ in range(t):
         if pos + 1 >= len(data):
             break
-        n = data[pos]
-        W = data[pos + 1]
+        n, cap = data[pos], data[pos + 1]
         pos += 2
         items = []
-        end = min(pos + 2 * n, len(data))
-        seg = data[pos:end]
-        pos = end
-        items = list(zip(seg[0::2], seg[1::2]))
-        out.append(str(solve_case(items, W)))
+        for _ in range(n):
+            if pos + 1 >= len(data):
+                break
+            items.append((data[pos], data[pos + 1]))
+            pos += 2
+        out.append(str(solve_case(items, cap)))
     sys.stdout.write("\n".join(out) + ("\n" if out else ""))
 
 
